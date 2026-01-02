@@ -1,0 +1,1071 @@
+// === CONFIGURATION (UPDATE THESE VALUES) ===
+const SPREADSHEET_ID = "1dCndiVCoj3CDbIDYZ3amFQw6ZEG5S-1dkAe28OZwivk";
+const DRIVE_FOLDER_ID = "1EJN34iU3DRjwPPhvCkyVKFh6vwNLaR5o";
+const RECIPIENT_EMAIL = "johninfant021Gmail.com";
+const RECIPIENT_EMAIL_CONTACT = "johninfant021@gmail.com";
+const RECIPIENT_EMAIL_REFERRAL = "johninfant021@gmai.com"; // NEW: Email for referral notifications
+const CAREER_SHEET_NAME = "Sheet1";
+const CONTACT_SHEET_NAME = "Sheet2";
+const REFERRAL_SHEET_NAME = "Sheet3";
+
+/**
+ * Handle GET requests - Test endpoint
+ */
+function doGet() {
+  return ContentService.createTextOutput(JSON.stringify({
+    status: "online",
+    message: "Career, Contact & Referral Form API is running",
+    timestamp: new Date().toISOString()
+  })).setMimeType(ContentService.MimeType.JSON);
+}
+
+/**
+ * Handle POST requests - Route to appropriate handler
+ */
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+
+  try {
+    lock.tryLock(10000);
+    
+    const formData = e.parameter || {};
+    
+    // Detect which form was submitted
+    if (formData.job_applied_for && formData.fileData) {
+      // Career Application (has job_applied_for and resume file)
+      return handleCareerApplication(e);
+    } else if (formData.candidateName && formData.candidateEmail) {
+      // Referral Form (has candidate information)
+      return handleReferralForm(e);
+    } else if (formData.message && !formData.job_applied_for) {
+      // Contact Form (has message field, no job)
+      return handleContactForm(e);
+    } else {
+      throw new Error("Unable to determine form type");
+    }
+
+  } catch (err) {
+    Logger.log("❌ Error: " + err.message);
+    return ContentService.createTextOutput(
+      JSON.stringify({
+        status: "error",
+        message: err.message
+      })
+    ).setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+}
+
+/**
+ * Handle Career Application Submission
+ */
+function handleCareerApplication(e) {
+  try {
+    Logger.log("📨 ========== NEW CAREER APPLICATION ==========");
+    
+    const formData = e.parameter || {};
+    Logger.log("Form data: " + JSON.stringify(formData));
+
+    // Parse applicant data
+    const applicantName = (formData.name || "").trim();
+    const applicantEmail = (formData.email || "").trim();
+    const applicantPhone = (formData.phone || "").trim();
+    const jobAppliedFor = (formData.job_applied_for || "").trim();
+    const fileData = formData.fileData || "";
+    const fileName = formData.fileName || "resume.pdf";
+    const mimeType = formData.mimeType || "application/pdf";
+
+    // Validate required fields
+    if (!applicantName) throw new Error("Missing required field: name");
+    if (!applicantEmail) throw new Error("Missing required field: email");
+    if (!jobAppliedFor) throw new Error("Missing required field: job_applied_for");
+    if (!fileData) throw new Error("Resume file is required");
+
+    // Validate email format
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(applicantEmail)) throw new Error("Invalid email format");
+
+    Logger.log(`📎 File received: ${fileName}`);
+
+    // Handle file upload
+    let fileUrl = "N/A";
+    try {
+      const fileBytes = Utilities.base64Decode(fileData);
+      const fileBlob = Utilities.newBlob(fileBytes, mimeType, fileName);
+
+      const folder = DriveApp.getFolderById(DRIVE_FOLDER_ID);
+      const safeName = applicantName.replace(/[^a-zA-Z0-9]/g, "_");
+      const safeJob = jobAppliedFor.replace(/[^a-zA-Z0-9]/g, "_").substring(0, 30);
+      const timestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd_HHmmss");
+      const fileExtension = fileName.split('.').pop();
+      const newFileName = `${safeJob}_${safeName}_${timestamp}.${fileExtension}`;
+
+      const newFile = folder.createFile(fileBlob);
+      newFile.setName(newFileName);
+      newFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+
+      fileUrl = newFile.getUrl();
+      Logger.log(`✅ File uploaded: ${newFileName}`);
+    } catch (fileError) {
+      throw new Error("Failed to upload resume file: " + fileError.message);
+    }
+
+    // Save to spreadsheet
+    const doc = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const sheet = doc.getSheetByName(CAREER_SHEET_NAME);
+    
+    if (!sheet) throw new Error(`Sheet "${CAREER_SHEET_NAME}" not found`);
+
+    if (sheet.getLastRow() === 0) {
+      const headers = ["Timestamp", "Position", "Full Name", "Email", "Phone", "Resume Link"];
+      sheet.appendRow(headers);
+      const headerRange = sheet.getRange(1, 1, 1, headers.length);
+      headerRange.setFontWeight("bold");
+      headerRange.setBackground("#86047d");
+      headerRange.setFontColor("#FFFFFF");
+    }
+
+    const newRowData = {
+      Timestamp: Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "MM/dd/yyyy HH:mm:ss"),
+      ApplyingFor: jobAppliedFor,
+      FullName: applicantName,
+      Email: applicantEmail,
+      Phone: applicantPhone || "N/A",
+      ResumeLink: fileUrl
+    };
+
+    sheet.appendRow([
+      newRowData.Timestamp,
+      newRowData.ApplyingFor,
+      newRowData.FullName,
+      newRowData.Email,
+      newRowData.Phone,
+      newRowData.ResumeLink
+    ]);
+
+    SpreadsheetApp.flush();
+    Logger.log("✅ Career application saved to Sheet1");
+
+    // Send notification
+    sendCareerNotificationEmail(newRowData);
+
+    return ContentService.createTextOutput(
+      JSON.stringify({
+        status: "success",
+        message: "Application submitted successfully",
+        applicant: applicantName,
+        fileUrl: fileUrl
+      })
+    ).setMimeType(ContentService.MimeType.JSON);
+
+  } catch (err) {
+    Logger.log("❌ Career Application Error: " + err.message);
+    sendCareerErrorEmail(e.parameter);
+    throw err;
+  }
+}
+
+/**
+ * Handle Contact Form Submission
+ */
+function handleContactForm(e) {
+  try {
+    Logger.log("📨 ========== NEW CONTACT SUBMISSION ==========");
+    
+    const formData = e.parameter || {};
+    Logger.log("Form data: " + JSON.stringify(formData));
+
+    // Parse contact data
+    const contactName = (formData.name || "").trim();
+    const contactEmail = (formData.email || "").trim();
+    const contactPhone = (formData.phone || "").trim();
+    const contactMessage = (formData.message || "").trim();
+
+    // Validate required fields
+    if (!contactName) throw new Error("Missing required field: name");
+    if (!contactEmail) throw new Error("Missing required field: email");
+    if (!contactPhone) throw new Error("Missing required field: phone");
+    if (!contactMessage) throw new Error("Missing required field: message");
+
+    // Validate email
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(contactEmail)) throw new Error("Invalid email format");
+
+    // Save to spreadsheet - Sheet2
+    const doc = SpreadsheetApp.openById(SPREADSHEET_ID);
+    let sheet = doc.getSheetByName(CONTACT_SHEET_NAME);
+    
+    // If Sheet2 doesn't exist, create it
+    if (!sheet) {
+      sheet = doc.insertSheet(CONTACT_SHEET_NAME);
+      Logger.log("✅ Created new sheet: " + CONTACT_SHEET_NAME);
+    }
+
+    // Add headers if this is a new sheet
+    if (sheet.getLastRow() === 0) {
+      const headers = ["Timestamp", "Full Name", "Email", "Phone", "Message"];
+      sheet.appendRow(headers);
+      const headerRange = sheet.getRange(1, 1, 1, headers.length);
+      headerRange.setFontWeight("bold");
+      headerRange.setBackground("#86047d");
+      headerRange.setFontColor("#FFFFFF");
+      
+      // Set column widths
+      sheet.setColumnWidth(1, 150); // Timestamp
+      sheet.setColumnWidth(2, 150); // Name
+      sheet.setColumnWidth(3, 200); // Email
+      sheet.setColumnWidth(4, 120); // Phone
+      sheet.setColumnWidth(5, 400); // Message
+      
+      Logger.log("✅ Headers created in Sheet2");
+    }
+
+    const newRowData = {
+      Timestamp: Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "MM/dd/yyyy HH:mm:ss"),
+      FullName: contactName,
+      Email: contactEmail,
+      Phone: contactPhone,
+      Message: contactMessage
+    };
+
+    sheet.appendRow([
+      newRowData.Timestamp,
+      newRowData.FullName,
+      newRowData.Email,
+      newRowData.Phone,
+      newRowData.Message
+    ]);
+
+    SpreadsheetApp.flush();
+    Logger.log("✅ Contact form saved to Sheet2");
+
+    // Send notification
+    sendContactNotificationEmail(newRowData);
+
+    return ContentService.createTextOutput(
+      JSON.stringify({
+        status: "success",
+        message: "Contact form submitted successfully",
+        contact: contactName
+      })
+    ).setMimeType(ContentService.MimeType.JSON);
+
+  } catch (err) {
+    Logger.log("❌ Contact Form Error: " + err.message);
+    sendContactErrorEmail(e.parameter);
+    throw err;
+  }
+}
+
+/**
+ * Handle Referral Form Submission
+ */
+function handleReferralForm(e) {
+  try {
+    Logger.log("📨 ========== NEW EMPLOYEE REFERRAL ==========");
+    
+    const formData = e.parameter || {};
+    Logger.log("Form data: " + JSON.stringify(formData));
+
+    // Parse referral data
+    const referrerName = (formData.referrerName || "").trim();
+    const referrerEmail = (formData.referrerEmail || "").trim();
+    const candidateName = (formData.candidateName || "").trim();
+    const candidateEmail = (formData.candidateEmail || "").trim();
+    const candidatePhone = (formData.candidatePhone || "").trim();
+    const positionReferred = (formData.positionReferred || "").trim();
+    const referralNotes = (formData.referralNotes || "").trim();
+
+    // Validate required fields
+    if (!referrerName) throw new Error("Missing required field: referrerName");
+    if (!referrerEmail) throw new Error("Missing required field: referrerEmail");
+    if (!candidateName) throw new Error("Missing required field: candidateName");
+    if (!candidateEmail) throw new Error("Missing required field: candidateEmail");
+    if (!candidatePhone) throw new Error("Missing required field: candidatePhone");
+    if (!positionReferred) throw new Error("Missing required field: positionReferred");
+
+    // Validate emails
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(referrerEmail)) throw new Error("Invalid referrer email format");
+    if (!emailRegex.test(candidateEmail)) throw new Error("Invalid candidate email format");
+
+    // Save to spreadsheet - Sheet3
+    const doc = SpreadsheetApp.openById(SPREADSHEET_ID);
+    let sheet = doc.getSheetByName(REFERRAL_SHEET_NAME);
+    
+    // If Sheet3 doesn't exist, create it
+    if (!sheet) {
+      sheet = doc.insertSheet(REFERRAL_SHEET_NAME);
+      Logger.log("✅ Created new sheet: " + REFERRAL_SHEET_NAME);
+    }
+
+    // Add headers if this is a new sheet
+    if (sheet.getLastRow() === 0) {
+      const headers = [
+        "Timestamp",
+        "Referrer Name",
+        "Referrer Email",
+        "Candidate Name",
+        "Candidate Email",
+        "Candidate Phone",
+        "Position Referred",
+        "Notes"
+      ];
+      sheet.appendRow(headers);
+      const headerRange = sheet.getRange(1, 1, 1, headers.length);
+      headerRange.setFontWeight("bold");
+      headerRange.setBackground("#86047d");
+      headerRange.setFontColor("#FFFFFF");
+      
+      // Set column widths
+      sheet.setColumnWidth(1, 150); // Timestamp
+      sheet.setColumnWidth(2, 150); // Referrer Name
+      sheet.setColumnWidth(3, 200); // Referrer Email
+      sheet.setColumnWidth(4, 150); // Candidate Name
+      sheet.setColumnWidth(5, 200); // Candidate Email
+      sheet.setColumnWidth(6, 130); // Candidate Phone
+      sheet.setColumnWidth(7, 180); // Position
+      sheet.setColumnWidth(8, 350); // Notes
+      
+      Logger.log("✅ Headers created in Sheet3");
+    }
+
+    const newRowData = {
+      Timestamp: Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "MM/dd/yyyy HH:mm:ss"),
+      ReferrerName: referrerName,
+      ReferrerEmail: referrerEmail,
+      CandidateName: candidateName,
+      CandidateEmail: candidateEmail,
+      CandidatePhone: candidatePhone,
+      PositionReferred: positionReferred,
+      Notes: referralNotes || "N/A"
+    };
+
+    sheet.appendRow([
+      newRowData.Timestamp,
+      newRowData.ReferrerName,
+      newRowData.ReferrerEmail,
+      newRowData.CandidateName,
+      newRowData.CandidateEmail,
+      newRowData.CandidatePhone,
+      newRowData.PositionReferred,
+      newRowData.Notes
+    ]);
+
+    SpreadsheetApp.flush();
+    Logger.log("✅ Referral saved to Sheet3");
+
+    // Send notification
+    sendReferralNotificationEmail(newRowData);
+
+    return ContentService.createTextOutput(
+      JSON.stringify({
+        status: "success",
+        message: "Referral submitted successfully",
+        referrer: referrerName,
+        candidate: candidateName
+      })
+    ).setMimeType(ContentService.MimeType.JSON);
+
+  } catch (err) {
+    Logger.log("❌ Referral Form Error: " + err.message);
+    sendReferralErrorEmail(e.parameter);
+    throw err;
+  }
+}
+
+/**
+ * Send Career Application Notification - Corporate Style
+ */
+function sendCareerNotificationEmail(data) {
+  try {
+    const subject = `🎯 New Job Application: ${data.ApplyingFor}`;
+    const htmlBody = `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0; background-color: #f5f5f5; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #f5f5f5; padding: 40px 20px;">
+    <tr>
+      <td align="center">
+        <!-- Main Container -->
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="max-width: 600px; background-color: #ffffff; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.1); overflow: hidden;">
+          
+          <!-- Header Section -->
+          <tr>
+            <td style="background: linear-gradient(135deg, #86047d 0%, #c021b6 100%); padding: 40px 40px 35px; text-align: center;">
+              <h1 style="margin: 0; color: #ffffff; font-size: 28px; font-weight: 700; letter-spacing: -0.5px;">New Job Application</h1>
+              <p style="margin: 10px 0 0 0; color: rgba(255,255,255,0.9); font-size: 16px; font-weight: 400;">Career Opportunity</p>
+            </td>
+          </tr>
+
+          <!-- Position Badge -->
+          <tr>
+            <td style="padding: 0 40px;">
+              <div style="background: linear-gradient(135deg, #86047d 0%, #c021b6 100%); margin: -20px auto 0; width: fit-content; padding: 12px 24px; border-radius: 25px; box-shadow: 0 4px 12px rgba(134, 4, 125, 0.3);">
+                <p style="margin: 0; color: #ffffff; font-size: 16px; font-weight: 700; text-align: center;">${data.ApplyingFor}</p>
+              </div>
+            </td>
+          </tr>
+
+          <!-- Content Section -->
+          <tr>
+            <td style="padding: 35px 40px;">
+              
+              <!-- Applicant Info -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td style="padding-bottom: 25px;">
+                    <h2 style="margin: 0 0 20px 0; color: #1a1a1a; font-size: 20px; font-weight: 700; border-bottom: 2px solid #f0f0f0; padding-bottom: 10px;">Applicant Details</h2>
+                  </td>
+                </tr>
+                
+                <!-- Name -->
+                <tr>
+                  <td style="padding: 12px 0; border-bottom: 1px solid #f5f5f5;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="140" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          👤 Full Name:
+                        </td>
+                        <td style="color: #1a1a1a; font-size: 15px; font-weight: 500;">
+                          ${data.FullName}
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Email -->
+                <tr>
+                  <td style="padding: 12px 0; border-bottom: 1px solid #f5f5f5;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="140" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          ✉️ Email:
+                        </td>
+                        <td style="color: #86047d; font-size: 15px; font-weight: 500;">
+                          <a href="mailto:${data.Email}" style="color: #86047d; text-decoration: none;">${data.Email}</a>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Phone -->
+                <tr>
+                  <td style="padding: 12px 0; border-bottom: 1px solid #f5f5f5;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="140" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          📞 Phone:
+                        </td>
+                        <td style="color: #1a1a1a; font-size: 15px; font-weight: 500;">
+                          <a href="tel:${data.Phone}" style="color: #1a1a1a; text-decoration: none;">${data.Phone}</a>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Submitted -->
+                <tr>
+                  <td style="padding: 12px 0;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="140" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          🕒 Submitted:
+                        </td>
+                        <td style="color: #1a1a1a; font-size: 15px; font-weight: 500;">
+                          ${data.Timestamp}
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Action Button -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top: 30px;">
+                <tr>
+                  <td align="center">
+                    <a href="${data.ResumeLink}" style="display: inline-block; background: linear-gradient(135deg, #86047d 0%, #c021b6 100%); color: #ffffff; padding: 14px 32px; text-decoration: none; border-radius: 8px; font-weight: 700; font-size: 15px; letter-spacing: 0.5px; box-shadow: 0 4px 15px rgba(134, 4, 125, 0.3); transition: all 0.3s;">
+                      📄 View Resume
+                    </a>
+                  </td>
+                </tr>
+              </table>
+
+            </td>
+          </tr>
+
+          <!-- Footer Section -->
+          <tr>
+            <td style="background-color: #f8f9fa; padding: 25px 40px; text-align: center; border-top: 1px solid #e9ecef;">
+              <p style="margin: 0; color: #6c757d; font-size: 13px; line-height: 1.6;">
+                This is an automated notification from your Career Application System.<br>
+                <strong style="color: #86047d;">Urpan Technologies Inc.</strong>
+              </p>
+            </td>
+          </tr>
+
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+    MailApp.sendEmail({
+      to: RECIPIENT_EMAIL,
+      subject: subject,
+      htmlBody: htmlBody
+    });
+    Logger.log("✅ Career notification sent");
+  } catch (err) {
+    Logger.log("⚠️ Failed to send career notification: " + err.message);
+  }
+}
+
+/**
+ * Send Contact Form Notification - Corporate Style
+ */
+function sendContactNotificationEmail(data) {
+  try {
+    const subject = `📩 New Contact Inquiry from ${data.FullName}`;
+    const htmlBody = `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0; background-color: #f5f5f5; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #f5f5f5; padding: 40px 20px;">
+    <tr>
+      <td align="center">
+        <!-- Main Container -->
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="max-width: 600px; background-color: #ffffff; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.1); overflow: hidden;">
+          
+          <!-- Header Section -->
+          <tr>
+            <td style="background: linear-gradient(135deg, #86047d 0%, #c021b6 100%); padding: 40px 40px 35px; text-align: center;">
+              <h1 style="margin: 0; color: #ffffff; font-size: 28px; font-weight: 700; letter-spacing: -0.5px;">New Contact Message</h1>
+              <p style="margin: 10px 0 0 0; color: rgba(255,255,255,0.9); font-size: 16px; font-weight: 400;">Customer Inquiry</p>
+            </td>
+          </tr>
+
+          <!-- Content Section -->
+          <tr>
+            <td style="padding: 35px 40px;">
+              
+              <!-- Contact Info -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td style="padding-bottom: 25px;">
+                    <h2 style="margin: 0 0 20px 0; color: #1a1a1a; font-size: 20px; font-weight: 700; border-bottom: 2px solid #f0f0f0; padding-bottom: 10px;">Contact Information</h2>
+                  </td>
+                </tr>
+                
+                <!-- Name -->
+                <tr>
+                  <td style="padding: 12px 0; border-bottom: 1px solid #f5f5f5;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="120" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          👤 Name:
+                        </td>
+                        <td style="color: #1a1a1a; font-size: 15px; font-weight: 500;">
+                          ${data.FullName}
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Email -->
+                <tr>
+                  <td style="padding: 12px 0; border-bottom: 1px solid #f5f5f5;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="120" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          ✉️ Email:
+                        </td>
+                        <td style="color: #86047d; font-size: 15px; font-weight: 500;">
+                          <a href="mailto:${data.Email}" style="color: #86047d; text-decoration: none;">${data.Email}</a>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Phone -->
+                <tr>
+                  <td style="padding: 12px 0; border-bottom: 1px solid #f5f5f5;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="120" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          📞 Phone:
+                        </td>
+                        <td style="color: #1a1a1a; font-size: 15px; font-weight: 500;">
+                          <a href="tel:${data.Phone}" style="color: #1a1a1a; text-decoration: none;">${data.Phone}</a>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Time -->
+                <tr>
+                  <td style="padding: 12px 0; padding-bottom: 25px;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="120" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          🕒 Received:
+                        </td>
+                        <td style="color: #1a1a1a; font-size: 15px; font-weight: 500;">
+                          ${data.Timestamp}
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Message Box -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td style="padding: 20px; background-color: #f8f9fa; border-left: 4px solid #86047d; border-radius: 6px;">
+                    <h3 style="margin: 0 0 12px 0; color: #86047d; font-size: 16px; font-weight: 700;">Message:</h3>
+                    <p style="margin: 0; color: #1a1a1a; font-size: 15px; line-height: 1.7; white-space: pre-wrap;">${data.Message}</p>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Action Button -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top: 30px;">
+                <tr>
+                  <td align="center">
+                    <a href="mailto:${data.Email}?subject=Re: Your Contact Inquiry" style="display: inline-block; background: linear-gradient(135deg, #86047d 0%, #c021b6 100%); color: #ffffff; padding: 14px 32px; text-decoration: none; border-radius: 8px; font-weight: 700; font-size: 15px; letter-spacing: 0.5px; box-shadow: 0 4px 15px rgba(134, 4, 125, 0.3);">
+                      📧 Reply via Email
+                    </a>
+                  </td>
+                </tr>
+              </table>
+
+            </td>
+          </tr>
+
+          <!-- Footer Section -->
+          <tr>
+            <td style="background-color: #f8f9fa; padding: 25px 40px; text-align: center; border-top: 1px solid #e9ecef;">
+              <p style="margin: 0; color: #6c757d; font-size: 13px; line-height: 1.6;">
+                This is an automated notification from your Contact Form System.<br>
+                <strong style="color: #86047d;">Urpan Technologies Inc.</strong>
+              </p>
+            </td>
+          </tr>
+
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+    MailApp.sendEmail({
+      to: RECIPIENT_EMAIL_CONTACT,
+      subject: subject,
+      htmlBody: htmlBody
+    });
+    Logger.log("✅ Contact notification sent");
+  } catch (err) {
+    Logger.log("⚠️ Failed to send contact notification: " + err.message);
+  }
+}
+
+/**
+ * Send Referral Notification - Corporate Style
+ */
+function sendReferralNotificationEmail(data) {
+  try {
+    const subject = `🤝 New Employee Referral: ${data.CandidateName} for ${data.PositionReferred}`;
+    const htmlBody = `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0; background-color: #f5f5f5; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #f5f5f5; padding: 40px 20px;">
+    <tr>
+      <td align="center">
+        <!-- Main Container -->
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="max-width: 600px; background-color: #ffffff; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.1); overflow: hidden;">
+          
+          <!-- Header Section -->
+          <tr>
+            <td style="background: linear-gradient(135deg, #86047d 0%, #c021b6 100%); padding: 40px 40px 35px; text-align: center;">
+              <h1 style="margin: 0; color: #ffffff; font-size: 28px; font-weight: 700; letter-spacing: -0.5px;">Employee Referral Program</h1>
+              <p style="margin: 10px 0 0 0; color: rgba(255,255,255,0.9); font-size: 16px; font-weight: 400;">New Candidate Referred</p>
+            </td>
+          </tr>
+
+          <!-- Position Badge -->
+          <tr>
+            <td style="padding: 0 40px;">
+              <div style="background: linear-gradient(135deg, #86047d 0%, #c021b6 100%); margin: -20px auto 0; width: fit-content; padding: 12px 24px; border-radius: 25px; box-shadow: 0 4px 12px rgba(134, 4, 125, 0.3);">
+                <p style="margin: 0; color: #ffffff; font-size: 16px; font-weight: 700; text-align: center;">${data.PositionReferred}</p>
+              </div>
+            </td>
+          </tr>
+
+          <!-- Content Section -->
+          <tr>
+            <td style="padding: 35px 40px;">
+              
+              <!-- Referrer Info -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td style="padding-bottom: 25px;">
+                    <h2 style="margin: 0 0 20px 0; color: #1a1a1a; font-size: 20px; font-weight: 700; border-bottom: 2px solid #f0f0f0; padding-bottom: 10px;">Referred By</h2>
+                  </td>
+                </tr>
+                
+                <!-- Referrer Name -->
+                <tr>
+                  <td style="padding: 12px 0; border-bottom: 1px solid #f5f5f5;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="140" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          👤 Name:
+                        </td>
+                        <td style="color: #1a1a1a; font-size: 15px; font-weight: 500;">
+                          ${data.ReferrerName}
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Referrer Email -->
+                <tr>
+                  <td style="padding: 12px 0; padding-bottom: 25px; border-bottom: 2px solid #f0f0f0;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="140" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          ✉️ Email:
+                        </td>
+                        <td style="color: #86047d; font-size: 15px; font-weight: 500;">
+                          <a href="mailto:${data.ReferrerEmail}" style="color: #86047d; text-decoration: none;">${data.ReferrerEmail}</a>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Candidate Info -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top: 30px;">
+                <tr>
+                  <td style="padding-bottom: 25px;">
+                    <h2 style="margin: 0 0 20px 0; color: #1a1a1a; font-size: 20px; font-weight: 700; border-bottom: 2px solid #f0f0f0; padding-bottom: 10px;">Candidate Details</h2>
+                  </td>
+                </tr>
+                
+                <!-- Candidate Name -->
+                <tr>
+                  <td style="padding: 12px 0; border-bottom: 1px solid #f5f5f5;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="140" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          👤 Name:
+                        </td>
+                        <td style="color: #1a1a1a; font-size: 15px; font-weight: 500;">
+                          ${data.CandidateName}
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Candidate Email -->
+                <tr>
+                  <td style="padding: 12px 0; border-bottom: 1px solid #f5f5f5;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="140" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          ✉️ Email:
+                        </td>
+                        <td style="color: #86047d; font-size: 15px; font-weight: 500;">
+                          <a href="mailto:${data.CandidateEmail}" style="color: #86047d; text-decoration: none;">${data.CandidateEmail}</a>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Candidate Phone -->
+                <tr>
+                  <td style="padding: 12px 0; border-bottom: 1px solid #f5f5f5;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="140" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          📞 Phone:
+                        </td>
+                        <td style="color: #1a1a1a; font-size: 15px; font-weight: 500;">
+                          <a href="tel:${data.CandidatePhone}" style="color: #1a1a1a; text-decoration: none;">${data.CandidatePhone}</a>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Submitted Time -->
+                <tr>
+                  <td style="padding: 12px 0; padding-bottom: 25px;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td width="140" style="color: #666666; font-size: 14px; font-weight: 600; vertical-align: top;">
+                          🕒 Submitted:
+                        </td>
+                        <td style="color: #1a1a1a; font-size: 15px; font-weight: 500;">
+                          ${data.Timestamp}
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Notes Box (if provided) -->
+              ${data.Notes !== 'N/A' ? `
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top: 20px;">
+                <tr>
+                  <td style="padding: 20px; background-color: #f8f9fa; border-left: 4px solid #86047d; border-radius: 6px;">
+                    <h3 style="margin: 0 0 12px 0; color: #86047d; font-size: 16px; font-weight: 700;">Additional Notes:</h3>
+                    <p style="margin: 0; color: #1a1a1a; font-size: 15px; line-height: 1.7; white-space: pre-wrap;">${data.Notes}</p>
+                  </td>
+                </tr>
+              </table>
+              ` : ''}
+
+              <!-- Action Button -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top: 30px;">
+                <tr>
+                  <td align="center">
+                    <a href="mailto:${data.CandidateEmail}?subject=Job Opportunity at Urpan Technologies" style="display: inline-block; background: linear-gradient(135deg, #86047d 0%, #c021b6 100%); color: #ffffff; padding: 14px 32px; text-decoration: none; border-radius: 8px; font-weight: 700; font-size: 15px; letter-spacing: 0.5px; box-shadow: 0 4px 15px rgba(134, 4, 125, 0.3);">
+                      📧 Contact Candidate
+                    </a>
+                  </td>
+                </tr>
+              </table>
+
+            </td>
+          </tr>
+
+          <!-- Footer Section -->
+          <tr>
+            <td style="background-color: #f8f9fa; padding: 25px 40px; text-align: center; border-top: 1px solid #e9ecef;">
+              <p style="margin: 0; color: #6c757d; font-size: 13px; line-height: 1.6;">
+                This is an automated notification from your Employee Referral Program.<br>
+                <strong style="color: #86047d;">Urpan Technologies Inc.</strong>
+              </p>
+            </td>
+          </tr>
+
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+    MailApp.sendEmail({
+      to: RECIPIENT_EMAIL_REFERRAL,
+      subject: subject,
+      htmlBody: htmlBody
+    });
+    Logger.log("✅ Referral notification sent");
+  } catch (err) {
+    Logger.log("⚠️ Failed to send referral notification: " + err.message);
+  }
+}
+
+/**
+ * Send Career Error Notification
+ */
+function sendCareerErrorEmail(data) {
+  try {
+    const subject = "⚠️ Career Application System Error";
+    const htmlBody = `
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"></head>
+<body style="margin: 0; padding: 0; background-color: #f5f5f5; font-family: Arial, sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #f5f5f5; padding: 40px 20px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="max-width: 600px; background-color: #ffffff; border-radius: 8px;">
+          <tr>
+            <td style="background: #dc3545; padding: 30px; text-align: center;">
+              <h1 style="margin: 0; color: #ffffff; font-size: 24px;">⚠️ System Error</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 30px;">
+              <p><strong>Error processing career application</strong></p>
+              <p>Applicant: ${data.name || "Unknown"}</p>
+              <p>Time: ${new Date().toLocaleString()}</p>
+              <p>Please check the system logs for details.</p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+    
+    MailApp.sendEmail({
+      to: RECIPIENT_EMAIL,
+      subject: subject,
+      htmlBody: htmlBody
+    });
+  } catch (err) {
+    Logger.log("⚠️ Failed to send career error email");
+  }
+}
+
+/**
+ * Send Contact Error Notification
+ */
+function sendContactErrorEmail(data) {
+  try {
+    const subject = "⚠️ Contact Form System Error";
+    const htmlBody = `
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"></head>
+<body style="margin: 0; padding: 0; background-color: #f5f5f5; font-family: Arial, sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #f5f5f5; padding: 40px 20px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="max-width: 600px; background-color: #ffffff; border-radius: 8px;">
+          <tr>
+            <td style="background: #dc3545; padding: 30px; text-align: center;">
+              <h1 style="margin: 0; color: #ffffff; font-size: 24px;">⚠️ System Error</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 30px;">
+              <p><strong>Error processing contact form</strong></p>
+              <p>Contact: ${data.name || "Unknown"}</p>
+              <p>Time: ${new Date().toLocaleString()}</p>
+              <p>Please check the system logs for details.</p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+    
+    MailApp.sendEmail({
+      to: RECIPIENT_EMAIL_CONTACT,
+      subject: subject,
+      htmlBody: htmlBody
+    });
+  } catch (err) {
+    Logger.log("⚠️ Failed to send contact error email");
+  }
+}
+
+/**
+ * Send Referral Error Notification
+ */
+function sendReferralErrorEmail(data) {
+  try {
+    const subject = "⚠️ Referral Form System Error";
+    const htmlBody = `
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"></head>
+<body style="margin: 0; padding: 0; background-color: #f5f5f5; font-family: Arial, sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #f5f5f5; padding: 40px 20px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="max-width: 600px; background-color: #ffffff; border-radius: 8px;">
+          <tr>
+            <td style="background: #dc3545; padding: 30px; text-align: center;">
+              <h1 style="margin: 0; color: #ffffff; font-size: 24px;">⚠️ System Error</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 30px;">
+              <p><strong>Error processing referral submission</strong></p>
+              <p>Referrer: ${data.referrerName || "Unknown"}</p>
+              <p>Time: ${new Date().toLocaleString()}</p>
+              <p>Please check the system logs for details.</p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+    
+    MailApp.sendEmail({
+      to: RECIPIENT_EMAIL_REFERRAL,
+      subject: subject,
+      htmlBody: htmlBody
+    });
+  } catch (err) {
+    Logger.log("⚠️ Failed to send referral error email");
+  }
+}
+
+/**
+ * Test configuration
+ */
+function testConfiguration() {
+  try {
+    Logger.log("🧪 Testing configuration...");
+    const doc = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const careerSheet = doc.getSheetByName(CAREER_SHEET_NAME);
+    const folder = DriveApp.getFolderById(DRIVE_FOLDER_ID);
+    
+    let contactSheet = doc.getSheetByName(CONTACT_SHEET_NAME);
+    if (!contactSheet) {
+      contactSheet = doc.insertSheet(CONTACT_SHEET_NAME);
+      Logger.log(`✅ Created ${CONTACT_SHEET_NAME}`);
+    }
+
+    let referralSheet = doc.getSheetByName(REFERRAL_SHEET_NAME);
+    if (!referralSheet) {
+      referralSheet = doc.insertSheet(REFERRAL_SHEET_NAME);
+      Logger.log(`✅ Created ${REFERRAL_SHEET_NAME}`);
+    }
+    
+    Logger.log(`✅ Spreadsheet: ${doc.getName()}`);
+    Logger.log(`✅ Career Sheet: ${careerSheet.getName()}`);
+    Logger.log(`✅ Contact Sheet: ${contactSheet.getName()}`);
+    Logger.log(`✅ Referral Sheet: ${referralSheet.getName()}`);
+    Logger.log(`✅ Folder: ${folder.getName()}`);
+    Logger.log(`✅ HR Email: ${RECIPIENT_EMAIL}`);
+    Logger.log(`✅ Info Email: ${RECIPIENT_EMAIL_CONTACT}`);
+    Logger.log(`✅ Referral Email: ${RECIPIENT_EMAIL_REFERRAL}`);
+    Logger.log("🎉 Configuration test passed!");
+    return true;
+  } catch (err) {
+    Logger.log(`❌ Configuration test failed: ${err.message}`);
+    return false;
+  }
+}
